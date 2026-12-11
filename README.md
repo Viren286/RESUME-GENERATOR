@@ -26,3 +26,12 @@ Each step checks its input before moving on: email and phone format, a real date
 ## Output
 
 Clicking **Generate Resume** saves `<Your_Name>_Resume.docx` to your `Downloads` folder. Sections you left empty are left out of the document.
+
+## Tests
+
+The validators and the `.docx` output are tested without opening any windows:
+
+```bash
+pip install pytest
+python -m pytest
+```
