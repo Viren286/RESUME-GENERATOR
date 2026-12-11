@@ -6,7 +6,53 @@ from docx.shared import Pt, RGBColor, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
+import datetime
 import os
+import re
+
+
+# ── Input validation helpers ───────────────────────────────────────────────────
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
+
+
+def is_valid_email(value):
+    return bool(EMAIL_RE.match(value.strip()))
+
+
+def is_valid_phone(value):
+    """Accept digits with optional +, spaces, dashes or brackets; 7–15 digits."""
+    value = value.strip()
+    if not re.fullmatch(r"\+?[\d\s\-()]+", value):
+        return False
+    return 7 <= len(re.sub(r"\D", "", value)) <= 15
+
+
+def is_valid_date(day, month, year):
+    try:
+        d = datetime.date(int(year), int(month), int(day))
+    except (TypeError, ValueError):
+        return False
+    return d <= datetime.date.today()
+
+
+def is_valid_year(value):
+    value = value.strip()
+    return value.isdigit() and len(value) == 4 and 1950 <= int(value) <= 2100
+
+
+def parse_number(value):
+    """Return value as a float, or None if it is not a number."""
+    try:
+        return float(value.strip().rstrip("%"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def safe_filename(text):
+    """Keep letters, digits, spaces, dots, dashes and underscores only."""
+    cleaned = re.sub(r"[^\w.\- ]", "", text).strip().replace(" ", "_")
+    return cleaned or "Resume"
 
 class ResumeGeneratorApp:
     def __init__(self, root):
@@ -121,6 +167,24 @@ class ResumeGeneratorApp:
             messagebox.showerror("Error", "All personal details are compulsory.")
             return
 
+        if not is_valid_email(self.email_entry.get()):
+            messagebox.showerror("Error", "Please enter a valid email address.")
+            return
+
+        if not is_valid_phone(self.phone_entry.get()):
+            messagebox.showerror(
+                "Error", "Please enter a valid phone number (7–15 digits)."
+            )
+            return
+
+        if not is_valid_date(self.date_entry.get(), self.month_entry.get(),
+                             self.year_entry.get()):
+            messagebox.showerror(
+                "Error",
+                "Date of birth is not a valid date. Use numbers, e.g. 05 / 08 / 2005."
+            )
+            return
+
         self.personal_df = pd.DataFrame([{
             "Name": self.name_entry.get(),
             "Email": self.email_entry.get(),
@@ -167,6 +231,18 @@ class ResumeGeneratorApp:
         ):
             messagebox.showerror("Error", "Class 10th details are compulsory.")
             return
+
+        for label, year_entry, pct_entry in [
+            ("Class 10th", self.class10_year, self.class10_percentage),
+            ("Class 12th", self.class12_year, self.class12_percentage),
+        ]:
+            if year_entry.get().strip() and not is_valid_year(year_entry.get()):
+                messagebox.showerror("Error", f"{label}: year of passing must be a 4-digit year.")
+                return
+            pct = parse_number(pct_entry.get()) if pct_entry.get().strip() else None
+            if pct_entry.get().strip() and (pct is None or not 0 <= pct <= 100):
+                messagebox.showerror("Error", f"{label}: percentage must be a number between 0 and 100.")
+                return
 
         school_data = [{
             "Class": "10th",
@@ -260,9 +336,41 @@ class ResumeGeneratorApp:
         }
 
 
+    def validate_degree(self, entries):
+        """Return an error message for a filled-in degree block, or None if it's fine."""
+        degree = entries["Degree"]
+        get = lambda key: entries[key].get().strip()
+
+        if not get("Institution Name") or not get("Year of Passing"):
+            return f"{degree}: institution name and year of passing are required."
+        if not is_valid_year(get("Year of Passing")):
+            return f"{degree}: year of passing must be a 4-digit year."
+
+        gpa, out_of = get("GPA"), get("GPA is out of")
+        if gpa or out_of:
+            gpa_n, out_n = parse_number(gpa), parse_number(out_of)
+            if gpa_n is None or out_n is None or out_n <= 0:
+                return f"{degree}: GPA and 'GPA is out of' must both be numbers."
+            if not 0 <= gpa_n <= out_n:
+                return f"{degree}: GPA can't be more than the maximum ({out_of})."
+        return None
+
     def save_higher_education_data(self):
         higher_data = []
         phd_data = []
+
+        if not any(self.btech_entries[key].get().strip()
+                   for key in self.btech_entries if key != "Degree"):
+            messagebox.showerror("Error", "BTech details are compulsory.")
+            return
+
+        for entries in [self.btech_entries, self.mtech_entries, self.phd_entries]:
+            filled = any(entries[key].get().strip() for key in entries if key != "Degree")
+            if filled:
+                error = self.validate_degree(entries)
+                if error:
+                    messagebox.showerror("Error", error)
+                    return
 
         for entries in [self.btech_entries, self.mtech_entries]:
             if any(entries[key].get().strip() for key in entries if key != "Degree"):
@@ -329,6 +437,8 @@ class ResumeGeneratorApp:
 
         entry = tk.Entry(popup, width=30, font=("Arial", 12))
         entry.pack(pady=10)
+        entry.focus_set()
+        entry.bind("<Return>", lambda event: save_command(entry.get(), popup))
 
         tk.Button(
             popup,
@@ -341,23 +451,37 @@ class ResumeGeneratorApp:
             padx=20
         ).pack(pady=10)
 
+    @staticmethod
+    def _already_added(df, column, value):
+        if df.empty:
+            return False
+        return value.strip().lower() in {str(v).strip().lower() for v in df[column]}
+
     def save_skill(self, skill, popup):
-        if skill.strip():
-            self.skills_df = pd.concat(
-                [self.skills_df, pd.DataFrame([{"Skill": skill}])],
-                ignore_index=True
-            )
-            self.skills_label.config(text=f"Skills Added: {len(self.skills_df)}")
-            popup.destroy()
+        if not skill.strip():
+            return
+        if self._already_added(self.skills_df, "Skill", skill):
+            messagebox.showinfo("Already added", f"'{skill.strip()}' is already in your skills.", parent=popup)
+            return
+        self.skills_df = pd.concat(
+            [self.skills_df, pd.DataFrame([{"Skill": skill.strip()}])],
+            ignore_index=True
+        )
+        self.skills_label.config(text=f"Skills Added: {len(self.skills_df)}")
+        popup.destroy()
 
     def save_tool(self, tool, popup):
-        if tool.strip():
-            self.tools_df = pd.concat(
-                [self.tools_df, pd.DataFrame([{"Tool Known": tool}])],
-                ignore_index=True
-            )
-            self.tools_label.config(text=f"Tools Added: {len(self.tools_df)}")
-            popup.destroy()
+        if not tool.strip():
+            return
+        if self._already_added(self.tools_df, "Tool Known", tool):
+            messagebox.showinfo("Already added", f"'{tool.strip()}' is already in your tools.", parent=popup)
+            return
+        self.tools_df = pd.concat(
+            [self.tools_df, pd.DataFrame([{"Tool Known": tool.strip()}])],
+            ignore_index=True
+        )
+        self.tools_label.config(text=f"Tools Added: {len(self.tools_df)}")
+        popup.destroy()
 
     def show_experience_page(self):
         self.clear_window()
@@ -380,40 +504,59 @@ class ResumeGeneratorApp:
         self.next_button(self.show_projects_page)
 
     def add_internship_popup(self):
-        fields = ["Organization", "Role", "Start Month", "Start Year", "End Month", "End Year"]
-        self.multi_input_popup("Add Internship", fields, self.save_internship)
+        fields = ["Organization", "Role", "Start Month", "Start Year",
+                  "End Month", "End Year", "Description (what you did)"]
+        self.multi_input_popup("Add Internship", fields, self.save_internship,
+                               required=["Organization", "Role"])
 
     def add_position_popup(self):
         fields = ["Position", "Organization", "Responsibility"]
-        self.multi_input_popup("Add Position and Responsibility", fields, self.save_position)
+        self.multi_input_popup("Add Position and Responsibility", fields, self.save_position,
+                               required=["Position", "Organization"])
 
     def add_award_popup(self):
         fields = ["Award / Achievement"]
-        self.multi_input_popup("Add Award and Achievement", fields, self.save_award)
+        self.multi_input_popup("Add Award and Achievement", fields, self.save_award,
+                               required=fields)
 
     def add_hobby_popup(self):
         fields = ["Interest / Hobby"]
-        self.multi_input_popup("Add Interest or Hobby", fields, self.save_hobby)
+        self.multi_input_popup("Add Interest or Hobby", fields, self.save_hobby,
+                               required=fields)
 
-    def multi_input_popup(self, title, fields, save_command):
+    def multi_input_popup(self, title, fields, save_command, required=()):
         popup = tk.Toplevel(self.root)
         popup.title(title)
-        popup.geometry("500x450")
+        popup.geometry(f"500x{140 + 62 * len(fields)}")
         popup.configure(bg="#f4f7fb")
 
         entries = {}
 
         for field in fields:
-            tk.Label(popup, text=field, font=("Arial", 11, "bold"),
+            label = f"{field} *" if field in required else field
+            tk.Label(popup, text=label, font=("Arial", 11, "bold"),
                      bg="#f4f7fb").pack(pady=5)
             entry = tk.Entry(popup, width=40, font=("Arial", 11))
             entry.pack(pady=3)
             entries[field] = entry
 
+        entries[fields[0]].focus_set()
+
+        def submit(event=None):
+            missing = [f for f in required if not entries[f].get().strip()]
+            if missing:
+                messagebox.showerror(
+                    "Missing details", "Please fill in: " + ", ".join(missing), parent=popup
+                )
+                return
+            save_command(entries, popup)
+
+        popup.bind("<Return>", submit)
+
         tk.Button(
             popup,
             text="Add Details",
-            command=lambda: save_command(entries, popup),
+            command=submit,
             bg="#2563eb",
             fg="white",
             font=("Arial", 11, "bold"),
@@ -422,34 +565,34 @@ class ResumeGeneratorApp:
             pady=6
         ).pack(pady=15)
 
+    @staticmethod
+    def _entries_to_row(entries):
+        return {field: entry.get().strip() for field, entry in entries.items()}
+
     def save_internship(self, entries, popup):
-        data = {field: entry.get() for field, entry in entries.items()}
         self.internships_df = pd.concat(
-            [self.internships_df, pd.DataFrame([data])],
+            [self.internships_df, pd.DataFrame([self._entries_to_row(entries)])],
             ignore_index=True
         )
         popup.destroy()
 
     def save_position(self, entries, popup):
-        data = {field: entry.get() for field, entry in entries.items()}
         self.positions_df = pd.concat(
-            [self.positions_df, pd.DataFrame([data])],
+            [self.positions_df, pd.DataFrame([self._entries_to_row(entries)])],
             ignore_index=True
         )
         popup.destroy()
 
     def save_award(self, entries, popup):
-        data = {field: entry.get() for field, entry in entries.items()}
         self.awards_df = pd.concat(
-            [self.awards_df, pd.DataFrame([data])],
+            [self.awards_df, pd.DataFrame([self._entries_to_row(entries)])],
             ignore_index=True
         )
         popup.destroy()
 
     def save_hobby(self, entries, popup):
-        data = {field: entry.get() for field, entry in entries.items()}
         self.hobbies_df = pd.concat(
-            [self.hobbies_df, pd.DataFrame([data])],
+            [self.hobbies_df, pd.DataFrame([self._entries_to_row(entries)])],
             ignore_index=True
         )
         popup.destroy()
@@ -476,12 +619,12 @@ class ResumeGeneratorApp:
 
     def add_project_popup(self):
         fields = ["Project Name", "Project Details", "Respective Links"]
-        self.multi_input_popup("Add Project", fields, self.save_project)
+        self.multi_input_popup("Add Project", fields, self.save_project,
+                               required=["Project Name"])
 
     def save_project(self, entries, popup):
-        data = {field: entry.get() for field, entry in entries.items()}
         self.projects_df = pd.concat(
-            [self.projects_df, pd.DataFrame([data])],
+            [self.projects_df, pd.DataFrame([self._entries_to_row(entries)])],
             ignore_index=True
         )
         popup.destroy()
@@ -497,7 +640,7 @@ class ResumeGeneratorApp:
 
         tk.Button(
             self.root,
-            text="Finish and Print DataFrames",
+            text="Generate Resume",
             command=self.finish,
             font=("Arial", 12, "bold"),
             bg="#16a34a",
@@ -508,48 +651,14 @@ class ResumeGeneratorApp:
         ).pack(pady=20)
 
     def finish(self):
+        # Capture the links first. Previously finish() was monkey-patched with
+        # the .docx generator, which skipped this step, so LinkedIn and GitHub
+        # never made it onto the resume.
         self.links_df = pd.DataFrame([{
-            "LinkedIn": self.linkedin_entry.get(),
-            "GitHub": self.github_entry.get()
+            "LinkedIn": self.linkedin_entry.get().strip(),
+            "GitHub": self.github_entry.get().strip()
         }])
-
-        print("\nPersonal Details DataFrame")
-        print(self.personal_df)
-
-        print("\nSchool Education DataFrame")
-        print(self.school_df)
-
-        print("\nBTech and MTech DataFrame")
-        print(self.higher_education_df)
-
-        print("\nPhD DataFrame")
-        print(self.phd_df)
-
-        print("\nSkills DataFrame")
-        print(self.skills_df)
-
-        print("\nTools Known DataFrame")
-        print(self.tools_df)
-
-        print("\nInternships DataFrame")
-        print(self.internships_df)
-
-        print("\nPositions and Responsibilities DataFrame")
-        print(self.positions_df)
-
-        print("\nAwards and Achievements DataFrame")
-        print(self.awards_df)
-
-        print("\nInterests and Hobbies DataFrame")
-        print(self.hobbies_df)
-
-        print("\nProjects DataFrame")
-        print(self.projects_df)
-
-        print("\nLinkedIn and GitHub DataFrame")
-        print(self.links_df)
-
-        messagebox.showinfo("Success", "All dataframes have been printed in the console.")
+        _generate_resume_docx(self)
 
 
 def _rgb(hex_color):
@@ -817,8 +926,9 @@ def _generate_resume_docx(self):
     if not self.internships_df.empty:
         _section_heading(doc, "Internships", ACCENT)
         for _, r in self.internships_df.iterrows():
-            period = (f"{r.get('Start Month','')} {r.get('Start Year','')} "
-                      f"– {r.get('End Month','')} {r.get('End Year','')}")
+            start = f"{r.get('Start Month','')} {r.get('Start Year','')}".strip()
+            end   = f"{r.get('End Month','')} {r.get('End Year','')}".strip()
+            period = " – ".join(x for x in [start, end or ("Present" if start else "")] if x)
  
             # Role  at  Organisation
             rp = doc.add_paragraph()
@@ -831,14 +941,24 @@ def _generate_resume_docx(self):
             at_r.font.size = Pt(10.5)
             at_r.font.name = "Calibri"
  
-            # Date range (muted, indented)
-            pp = doc.add_paragraph(period)
-            pp.paragraph_format.left_indent  = Inches(0.18)
-            pp.paragraph_format.space_after  = Pt(4)
-            pp.runs[0].font.size      = Pt(9)
-            pp.runs[0].font.name      = "Calibri"
-            pp.runs[0].font.color.rgb = RGBColor(*_rgb(GREY))
- 
+            # Date range (muted, indented); skipped when no dates were given
+            if period:
+                pp = doc.add_paragraph(period)
+                pp.paragraph_format.left_indent  = Inches(0.18)
+                pp.paragraph_format.space_after  = Pt(4)
+                pp.runs[0].font.size      = Pt(9)
+                pp.runs[0].font.name      = "Calibri"
+                pp.runs[0].font.color.rgb = RGBColor(*_rgb(GREY))
+
+            # What you did (optional)
+            desc = str(r.get("Description (what you did)", "") or "").strip()
+            if desc and desc.lower() != "nan":
+                dp = doc.add_paragraph(f"  •  {desc}")
+                dp.paragraph_format.left_indent = Inches(0.18)
+                dp.paragraph_format.space_after = Pt(4)
+                dp.runs[0].font.size = Pt(10)
+                dp.runs[0].font.name = "Calibri"
+
     # ═════════════════════════════════════════════════════════════════════════
     #  POSITIONS OF RESPONSIBILITY
     # ═════════════════════════════════════════════════════════════════════════
@@ -913,7 +1033,7 @@ def _generate_resume_docx(self):
     if not self.hobbies_df.empty:
         _section_heading(doc, "Interests & Hobbies", ACCENT)
         items = list(self.hobbies_df["Interest / Hobby"])
-        hp    = doc.add_paragraph("   |   ".join(items))
+        hp    = doc.add_paragraph("   |   ".join(str(i) for i in items))
         hp.runs[0].font.size = Pt(10)
         hp.runs[0].font.name = "Calibri"
  
@@ -923,8 +1043,7 @@ def _generate_resume_docx(self):
  
     name_slug = "Resume"
     if not self.personal_df.empty:
-        name_slug = (self.personal_df.iloc[0]["Name"].strip()
-                                                     .replace(" ", "_") + "_Resume")
+        name_slug = safe_filename(str(self.personal_df.iloc[0]["Name"])) + "_Resume"
  
     downloads = os.path.join(os.path.expanduser("~"), "Downloads")
     os.makedirs(downloads, exist_ok=True)
@@ -937,11 +1056,7 @@ def _generate_resume_docx(self):
     )
  
  
-# ── Monkey-patch: silently replace finish() in the existing class ──────────────
-#    No change to the original class definition is needed.
-ResumeGeneratorApp.finish = _generate_resume_docx
-
-
-root = tk.Tk()
-app = ResumeGeneratorApp(root)
-root.mainloop()
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = ResumeGeneratorApp(root)
+    root.mainloop()
